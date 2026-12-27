@@ -495,7 +495,7 @@
  
 --- a/qml/RunCommand.qml
 +++ b/qml/RunCommand.qml
-@@ -24,8 +24,58 @@
+@@ -24,8 +24,59 @@
      property string query
      property string singleRunner
      property bool showHistory: false
@@ -532,8 +532,9 @@
 +        queryField.forceActiveFocus()
 +    }
 +
++    // SearchField already handles Ctrl+F: focus the field and select its text.
 +    Shortcut {
-+        sequence: "Ctrl+F"
++        sequence: "Ctrl+Shift+F"
 +        enabled: !root.settingsOpen
 +        onActivated: root.toggleFileSearch()
 +    }
@@ -554,7 +555,7 @@
  
      LayoutMirroring.enabled: Application.layoutDirection === Qt.RightToLeft
      LayoutMirroring.childrenInherit: true
-@@ -81,6 +131,8 @@
+@@ -81,6 +132,8 @@
                  root.query = ""
                  fadedTextCompletion.text = "";
                  root.showHistory = false
@@ -563,7 +564,7 @@
              }
          }
      }
-@@ -97,10 +149,25 @@
+@@ -97,10 +150,25 @@
          }
      }
      
@@ -591,7 +592,7 @@
  
          PlasmaComponents3.ToolButton {
              id: usageHelpButton
-@@ -118,7 +185,7 @@
+@@ -118,7 +186,7 @@
              }
          }
          PlasmaComponents3.ToolButton {
@@ -600,7 +601,7 @@
              icon.name: results.singleRunnerMetaData.iconName
              onClicked: () => {
                  root.singleRunner = ""
-@@ -137,22 +204,32 @@
+@@ -137,22 +205,32 @@
              property bool allowCompletion: false
              readonly property ListView activeListView: historyScrollView.visible ? listView : results
  
@@ -637,7 +638,7 @@
                  leftPadding: parent.leftPadding
                  topPadding: parent.topPadding
                  rightPadding: parent.rightPadding
-@@ -310,19 +387,29 @@
+@@ -310,19 +388,29 @@
              }
          }
          PlasmaComponents3.ToolButton {
@@ -650,7 +651,7 @@
 +            KeyNavigation.right: configureButton
 +            KeyNavigation.down: queryField.activeListView
 +            PlasmaComponents3.ToolTip {
-+                text: i18n("Search files only (Ctrl+F)")
++                text: i18n("Search files only (Ctrl+Shift+F)")
 +            }
 +        }
 +        PlasmaComponents3.ToolButton {
@@ -676,7 +677,7 @@
              }
          }
          PlasmaComponents3.ToolButton {
-@@ -340,12 +427,131 @@
+@@ -340,12 +428,131 @@
          }
      }
  
@@ -810,7 +811,7 @@
          // This replaces the ColumnLayout spacing
          Layout.topMargin: Kirigami.Units.smallSpacing
  
-@@ -358,8 +564,9 @@
+@@ -358,8 +565,9 @@
              }
          }
  
@@ -821,7 +822,7 @@
              queryString: root.query
              queryField: queryField
              singleRunner: root.singleRunner
-@@ -385,6 +592,20 @@
+@@ -385,6 +593,20 @@
          }
      }
  
@@ -842,7 +843,7 @@
      PlasmaComponents3.ScrollView {
          id: historyScrollView
          Layout.fillWidth: true
-@@ -392,7 +613,7 @@
+@@ -392,7 +614,7 @@
          Layout.maximumHeight: listView.contentHeight
          // This replaces the ColumnLayout spacing
          Layout.topMargin: Kirigami.Units.smallSpacing

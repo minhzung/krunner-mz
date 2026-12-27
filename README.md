@@ -5,7 +5,8 @@ A user-local KRunner build for Plasma **6.8.4**, with a wider results list, read
 ## Use
 
 - **Alt+Space:** open KRunner as usual. Matching parts of result titles are amber; file paths use neutral gray and show the final folder more prominently.
-- **Ctrl+F:** toggle Baloo file-only search without losing the text already entered.
+- **Ctrl+F:** return from results to the search field and select the current query. Use an arrow key to move the cursor without replacing it.
+- **Ctrl+Shift+F** or the folder button: toggle Baloo file-only search without losing the text already entered.
 - **Enter:** open the result. **Shift+Enter:** reveal a Baloo result in the file manager. **Ctrl+Shift+C:** copy its full path.
 - **Gear → KRunner-mz Settings:** background opacity (10–100%), Glass effect, and path font family, weight, and size. Glass uses the existing KWin blur and a subtle highlight; it does not sample other applications or run a custom shader. Blur requires compositor support.
 
