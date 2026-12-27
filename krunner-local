@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+version=6.8.4
+src_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/krunner-local
+local_dir=$HOME/.local/lib/krunner-local
+config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
+dropin_dir=$config_dir/systemd/user/plasma-krunner.service.d
+dropin=$dropin_dir/70-krunner-local.conf
+state=${XDG_STATE_HOME:-$HOME/.local/state}/krunner-local
+sources=(krunner_appstream krunner_bookmarksrunner krunner_recentdocuments browserhistory browsertabs krunner_webshortcuts)
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+check_versions() {
+    local pkg installed
+    for pkg in plasma-workspace milou libplasma; do
+        installed=$(pacman -Q "$pkg") || exit 1
+        [[ $installed == "$pkg $version-"* ]] || fail "Expected $pkg $version, found $installed. Stock KRunner remains available."
+    done
+}
+fetch() {
+    local url=$1 path=$2 digest=$3
+    curl -fsSL --retry 2 --max-time 30 "$url" -o "$path"
+    printf '%s  %s\n' "$digest" "$path" | sha256sum --check --status || fail "Checksum mismatch: $path"
+}
+
+build() (
+    check_versions
+    mkdir -p "$cache"
+    local work source ecm
+    local -a cmake cmake_args
+    work=$(mktemp -d "$cache/build.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    source=$work/source
+    mkdir -p "$source/qml" "$source/dbus"
+    if command -v cmake >/dev/null; then
+        cmake=(cmake)
+    elif command -v uvx >/dev/null; then
+        cmake=(uvx --from cmake==4.5.1 cmake)
+    else
+        fail "Install CMake or uvx to build the local KRunner."
+    fi
+
+    local base=https://raw.githubusercontent.com/KDE/plasma-workspace/v$version/krunner
+    fetch "$base/main.cpp" "$source/main.cpp" 0b4540ea072011e1dfe0760a78b48153a6a7d802d666666333d2bcd5847d6bdd
+    fetch "$base/view.cpp" "$source/view.cpp" fd22c7f535caa0563277bb35052ab55c5062c02e5eab2083276a642248d98c11
+    fetch "$base/view.h" "$source/view.h" e85b8cb9917c9569b3ac354f0da8fe0a981962ec67b3ef70548955b285cf3329
+    fetch "$base/qml/RunCommand.qml" "$source/qml/RunCommand.qml" 460a96c804e44bde65ba00b2adeaf819cf34ddd937a34e81e3dc380b82517f5b
+    fetch "$base/dbus/org.kde.krunner.App.xml" "$source/dbus/org.kde.krunner.App.xml" 0b518dbf0684757084ab76527e641a5f7494ba2d90130c94ad15d88944a48115
+    cp /usr/lib/qt6/qml/org/kde/milou/{ResultsView,ResultDelegate}.qml "$source/qml/"
+    (cd "$source"; patch --batch --forward --fuzz=0 -p1 < "$src_dir/ui.patch")
+
+    ecm=/usr/share/ECM/cmake
+    if [[ ! -f $ecm/ECMConfig.cmake ]]; then
+        ecm=$cache/ecm-6.33.0/share/ECM/cmake
+        if [[ ! -f $ecm/ECMConfig.cmake ]]; then
+            fetch 'https://download.kde.org/stable/frameworks/6.33/extra-cmake-modules-6.33.0.tar.xz' "$work/ecm.tar.xz" fac715dbed88a9faa8ca0c43d7c2fc83d748707a5038178c472ed469cef6fd12
+            tar -xJf "$work/ecm.tar.xz" -C "$work"
+            "${cmake[@]}" -S "$work/extra-cmake-modules-6.33.0" -B "$work/ecm-build" -DBUILD_TESTING=OFF -DBUILD_HTML_DOCS=OFF -DBUILD_MAN_DOCS=OFF -DBUILD_QTHELP_DOCS=OFF -DCMAKE_INSTALL_PREFIX="$cache/ecm-6.33.0"
+            "${cmake[@]}" --install "$work/ecm-build" > "$work/ecm-install.log" || { tail -40 "$work/ecm-install.log"; exit 1; }
+        fi
+    fi
+    cmake_args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DWORKSPACE_SOURCE="$source" -DECM_DIR="$ecm")
+    "${cmake[@]}" -S "$src_dir" -B "$work/out" "${cmake_args[@]}"
+    "${cmake[@]}" --build "$work/out" -j "${JOBS:-3}"
+    install -m 0755 "$work/out/krunner" "$cache/krunner.new"
+    mv -f -- "$cache/krunner.new" "$cache/krunner"
+    printf 'Built: %s\n' "$cache/krunner"
+)
+
+restore_sources() {
+    local key prior
+    [[ -f $state/plugin-keys.tsv ]] || return 0
+    while IFS=$'\t' read -r key prior; do
+        # Preserve changes made later in System Settings.
+        [[ $(kreadconfig6 --file krunnerrc --group Plugins --key "$key" --default __unset__) == false ]] || continue
+        if [[ $prior == __unset__ ]]; then
+            kwriteconfig6 --file krunnerrc --group Plugins --key "$key" --delete
+        else
+            kwriteconfig6 --file krunnerrc --group Plugins --key "$key" "$prior"
+        fi
+    done < "$state/plugin-keys.tsv"
+    rm -- "$state/plugin-keys.tsv"
+}
+
+rollback() {
+    rm -f -- "$dropin"
+    restore_sources
+    systemctl --user daemon-reload
+    systemctl --user restart plasma-krunner.service
+}
+
+activate() {
+    check_versions
+    [[ -x $cache/krunner ]] || fail "Build first with: $0 build"
+    mkdir -p "$local_dir" "$dropin_dir" "$state"
+    # Replacement via rename avoids trying to overwrite a running executable.
+    install -m 0755 "$cache/krunner" "$local_dir/krunner.new"
+    mv -f -- "$local_dir/krunner.new" "$local_dir/krunner"
+    install -m 0755 "$src_dir/launch" "$local_dir/launch"
+    if [[ ! -f $state/plugin-keys.tsv ]]; then
+        local id key
+        for id in "${sources[@]}"; do
+            key=${id}Enabled
+            printf '%s\t%s\n' "$key" "$(kreadconfig6 --file krunnerrc --group Plugins --key "$key" --default __unset__)"
+        done > "$state/plugin-keys.tsv"
+        for id in "${sources[@]}"; do
+            kwriteconfig6 --file krunnerrc --group Plugins --key "${id}Enabled" false
+        done
+    fi
+    printf '[Service]\nExecStart=\nExecStart=%%h/.local/lib/krunner-local/launch\n' > "$dropin"
+    if ! systemctl --user daemon-reload || ! systemctl --user restart plasma-krunner.service; then
+        rollback
+        fail 'Local KRunner did not start; restored stock KRunner.'
+    fi
+    local pid exe
+    pid=$(systemctl --user show --property=MainPID --value plasma-krunner.service)
+    exe=$(readlink "/proc/$pid/exe" || true)
+    if [[ $exe != "$local_dir/krunner" ]] || ! qdbus6 org.kde.krunner /App >/dev/null; then
+        rollback
+        fail 'Local KRunner did not own the expected service; restored stock KRunner.'
+    fi
+    printf 'Active: %s\n' "$exe"
+}
+
+case ${1:-} in
+    build) build ;;
+    install) activate ;;
+    rollback) rollback ;;
+    import-settings|export-settings)
+        [[ $# == 2 && -n $2 ]] || fail "Usage: bash $0 $1 FILE"
+        check_versions
+        [[ -x $local_dir/krunner ]] || fail "Build and install KRunner-mz first."
+        "$local_dir/krunner" "--$1=$2"
+        if [[ $1 == import-settings ]]; then
+            systemctl --user restart plasma-krunner.service
+        fi
+        ;;
+    *) fail "Usage: bash $0 {build|install|rollback|import-settings FILE|export-settings FILE}" ;;
+esac

@@ -1,0 +1,14 @@
+# This repository contains source and one synthetic profile only.
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/README.md
+!/NOTICE
+!/LICENSES/
+!/krunner-local
+!/launch
+!/ui.patch
+!/settings.example.json
+!/tests/
+/tests/*
+!/tests/profile-smoke.py

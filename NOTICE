@@ -1,0 +1,13 @@
+KRunner-mz is an unofficial, user-local modification of KDE KRunner.
+
+Original material in ui.patch comes from KDE Plasma Workspace and Milou:
+  https://invent.kde.org/plasma/plasma-workspace
+  https://invent.kde.org/plasma/milou
+KRunner source: KDE contributors, including Marco Martin (2012, 2014).
+Milou delegates: Vishesh Handa (2013–2014) and Kai Uwe Broulik (2015–2016).
+Original licensing headers remain in the upstream files applied at build time.
+KRunner source is GPL-2.0-or-later. The Milou source used here is available under
+LGPL-2.1-only or LGPL-3.0-only (among the choices in its original headers).
+New project code and documentation are GPL-2.0-or-later. See LICENSES/.
+
+KRunner-mz is not affiliated with or endorsed by KDE or by the font authors.

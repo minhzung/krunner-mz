@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+workdir=${BASH_SOURCE[0]%/*}
+version=6.8.4
+workspace=$(pacman -Q plasma-workspace 2>/dev/null || true)
+milou=$(pacman -Q milou 2>/dev/null || true)
+libplasma=$(pacman -Q libplasma 2>/dev/null || true)
+if [[ $workspace == "plasma-workspace $version-"* && $milou == "milou $version-"* && $libplasma == "libplasma $version-"* && -x $workdir/krunner ]]; then
+    exec "$workdir/krunner" --daemon
+fi
+printf 'Local KRunner needs Plasma Workspace, Milou and libplasma %s; launching the system binary.\n' "$version" >&2
+exec /usr/bin/krunner --daemon

@@ -1,0 +1,1065 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -55,7 +55,8 @@
+     //     TODO: Make it a QGuiApplication once we don't depend on KDELibs4Support
+     //     QGuiApplication app(argc, argv);
+ 
+-    KAboutData aboutData(u"krunner"_s, i18n("KRunner"), QStringLiteral(PROJECT_VERSION), i18n("Run Command interface"), KAboutLicense::GPL);
++    // Keep the original component ID, shortcuts, D-Bus name and shared config.
++    KAboutData aboutData(u"krunner"_s, u"KRunner-mz"_s, QStringLiteral(PROJECT_VERSION), i18n("Run Command interface"), KAboutLicense::GPL);
+ 
+     KAboutData::setApplicationData(aboutData);
+     app.setQuitOnLastWindowClosed(false);
+@@ -66,12 +67,16 @@
+     QCommandLineOption replaceOption({u"replace"_s}, i18n("Replace an existing instance"));
+     QCommandLineOption runnerId({u"runner"_s}, i18n("Show only results from the given plugin"), u"runner"_s);
+     QCommandLineOption listOption({u"list"_s}, i18n("List available plugins"));
++    QCommandLineOption importOption(u"import-settings"_s, i18n("Import a KRunner-mz appearance profile"), u"file"_s);
++    QCommandLineOption exportOption(u"export-settings"_s, i18n("Export the KRunner-mz appearance profile"), u"file"_s);
+ 
+     parser.addOption(clipboardOption);
+     parser.addOption(daemonOption);
+     parser.addOption(replaceOption);
+     parser.addOption(runnerId);
+     parser.addOption(listOption);
++    parser.addOption(importOption);
++    parser.addOption(exportOption);
+     parser.addPositionalArgument(u"query"_s, i18n("The query to run, only used if -c is not provided"));
+ 
+     aboutData.setupCommandLine(&parser);
+@@ -79,6 +84,15 @@
+     parser.process(app);
+     aboutData.processCommandLine(&parser);
+ 
++    if (parser.isSet(importOption) || parser.isSet(exportOption)) {
++        if (parser.isSet(importOption) && parser.isSet(exportOption)) {
++            qCritical("Choose only one of --import-settings or --export-settings.");
++            return 1;
++        }
++        return (parser.isSet(importOption) ? View::importAppearance(parser.value(importOption))
++                                          : View::exportAppearance(parser.value(exportOption))) ? 0 : 1;
++    }
++
+     if (parser.isSet(listOption)) {
+         const auto runners = KRunner::RunnerManager::runnerMetaDataList();
+         const QString headline = i18nc("Header for command line output", "Available KRunner plugins, pluginId");
+--- a/view.h
++++ b/view.h
+@@ -11,6 +11,8 @@
+ #include <KPluginMetaData>
+ #include <KSharedConfig>
+ #include <PlasmaActivities/Consumer>
++#include <QFont>
++#include <QPointer>
+ #include <QQuickView>
+ #include <qqmlregistration.h>
+ 
+@@ -27,6 +29,9 @@
+     QML_UNCREATABLE("")
+     Q_CLASSINFO("D-Bus Interface", "org.kde.krunner.App")
+ 
++    Q_PROPERTY(int backgroundOpacity READ backgroundOpacity WRITE setBackgroundOpacity NOTIFY backgroundOpacityChanged)
++    Q_PROPERTY(bool glassEnabled READ glassEnabled WRITE setGlassEnabled NOTIFY glassEnabledChanged)
++    Q_PROPERTY(QFont pathFont READ pathFont NOTIFY pathFontChanged)
+     Q_PROPERTY(bool pinned READ pinned WRITE setPinned NOTIFY pinnedChanged)
+     Q_PROPERTY(bool helpEnabled READ helpEnabled NOTIFY helpEnabledChanged)
+     Q_PROPERTY(bool retainPriorSearch READ retainPriorSearch NOTIFY retainPriorSearchChanged)
+@@ -43,6 +48,20 @@
+     };
+     Q_ENUM(HistoryBehavior)
+ 
++    Q_INVOKABLE QString localPath(const QUrl &url) const;
++    Q_INVOKABLE void copyPath(const QString &path) const;
++    Q_INVOKABLE QStringList pathFontFamilies() const;
++    Q_INVOKABLE void setPathFont(const QString &family, int weight, int pointSize);
++    Q_INVOKABLE void resetPathFont();
++    QFont pathFont() const;
++    static bool importAppearance(const QString &fileName);
++    static bool exportAppearance(const QString &fileName);
++
++    int backgroundOpacity() const;
++    void setBackgroundOpacity(int opacity);
++    bool glassEnabled() const;
++    void setGlassEnabled(bool enabled);
++
+     void positionOnScreen();
+ 
+     bool freeFloating() const;
+@@ -80,6 +99,9 @@
+     }
+ 
+ Q_SIGNALS:
++    void backgroundOpacityChanged();
++    void glassEnabledChanged();
++    void pathFontChanged();
+     void pinnedChanged();
+     void helpEnabledChanged();
+     void activityChanged(const QString &activity);
+@@ -100,13 +122,26 @@
+     void objectIncubated();
+     void slotFocusWindowChanged();
+ 
++private Q_SLOTS:
++    void refreshGlassBlur();
++
+ private:
++    void applyBackgroundOpacity(int opacity);
++    void applyGlassEnabled(bool enabled);
++    bool applyPathFont(const QString &family, int weight, int pointSize);
++    void saveAppearance() const;
++    void updateGlassBlur();
+     void writeHistory();
+     QPoint m_customPos;
+     QMargins margins();
+     std::shared_ptr<QQmlEngine> m_engine;
+     KConfigGroup m_config;
+     KConfigGroup m_stateData;
++    QPointer<QQuickItem> m_backgroundFrame;
++    int m_backgroundOpacity = 100;
++    bool m_glassEnabled = false;
++    bool m_appearanceLoaded = false;
++    QFont m_pathFont;
+     KConfigWatcher::Ptr m_configWatcher;
+     bool m_floating = false;
+     bool m_pinned = false;
+--- a/view.cpp
++++ b/view.cpp
+@@ -9,12 +9,19 @@
+ #include <QAction>
+ #include <QClipboard>
+ #include <QDebug>
++#include <QDir>
++#include <QFileInfo>
++#include <QFontDatabase>
+ #include <QGuiApplication>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QPlatformSurfaceEvent>
+ #include <QQmlContext>
+ #include <QQmlEngine>
+ #include <QQuickItem>
++#include <QSaveFile>
+ #include <QScreen>
++#include <QStandardPaths>
+ 
+ #include <KAuthorized>
+ #include <KCrash>
+@@ -24,16 +31,104 @@
+ #include <KWindowEffects>
+ #include <KWindowSystem>
+ 
++#include <Plasma/Theme>
+ #include <PlasmaQuick/PlasmaQuick>
+ 
+ #include <LayerShellQt/Window>
+ #include <algorithm>
++#include <optional>
+ #include <qnamespace.h>
+ 
+ #include "appadaptor.h"
+ 
+ KCONFIGGROUP_DECLARE_ENUM_QOBJECT(View, HistoryBehavior)
+ 
++namespace
++{
++constexpr auto defaultPathFontFamily = "JetBrains Mono";
++constexpr auto fallbackPathFontFamily = "Noto Sans Mono";
++constexpr int defaultPathFontWeight = QFont::Light;
++constexpr int defaultPathFontSize = 10;
++constexpr qint64 maxProfileBytes = 16 * 1024;
++
++struct Appearance {
++    int opacity = 95;
++    bool glass = true;
++    QString family = QString::fromLatin1(defaultPathFontFamily);
++    int weight = defaultPathFontWeight;
++    int size = defaultPathFontSize;
++};
++
++bool validWeight(int weight)
++{
++    return weight == QFont::Light || weight == QFont::Normal || weight == QFont::Medium || weight == QFont::DemiBold;
++}
++
++bool validFamily(const QString &family)
++{
++    // Portable profiles accept a font family name, never a file or URL.
++    return !family.isEmpty() && family == family.trimmed() && family.size() <= 120
++        && std::all_of(family.cbegin(), family.cend(), [](QChar ch) {
++            return ch.isLetterOrNumber() || QStringView(u" -_'.&[](),+").contains(ch);
++        });
++}
++
++QString appearanceFile()
++{
++    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/krunner-mz/settings.json"_s;
++}
++
++std::optional<Appearance> readProfile(const QString &name)
++{
++    QFile file(name);
++    if (!QFileInfo(name).isFile() || !file.open(QIODevice::ReadOnly)) {
++        return std::nullopt;
++    }
++    const auto data = file.read(maxProfileBytes + 1);
++    if (data.size() > maxProfileBytes) {
++        return std::nullopt;
++    }
++    const auto json = QJsonDocument::fromJson(data).object();
++    const auto font = json.value(u"pathFont").toObject();
++    const Appearance result{json.value(u"backgroundOpacity").toInt(-1), json.value(u"glassEffect").toBool(),
++                            font.value(u"family").toString(), font.value(u"weight").toInt(-1), font.value(u"sizePt").toInt(-1)};
++    if (json.size() != 4 || json.value(u"version").toInt(-1) != 1 || !json.value(u"glassEffect").isBool() || font.size() != 3
++        || result.opacity < 10 || result.opacity > 100 || !validFamily(result.family) || !validWeight(result.weight)
++        || result.size < 8 || result.size > 24) {
++        return std::nullopt;
++    }
++    return result;
++}
++
++bool writeProfile(const QString &name, const Appearance &profile)
++{
++    const QJsonObject font{{u"family"_s, profile.family}, {u"weight"_s, profile.weight}, {u"sizePt"_s, profile.size}};
++    const QJsonObject json{{u"version"_s, 1}, {u"backgroundOpacity"_s, profile.opacity}, {u"glassEffect"_s, profile.glass}, {u"pathFont"_s, font}};
++    const auto data = QJsonDocument(json).toJson();
++    QSaveFile file(name);
++    return file.open(QIODevice::WriteOnly) && file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
++        && file.write(data) == data.size() && file.commit();
++}
++
++Appearance legacyAppearance()
++{
++    const KConfigGroup legacy(KSharedConfig::openConfig(u"krunnerrc"_s), u"General"_s);
++    Appearance profile;
++    profile.opacity = std::clamp(legacy.readEntry("MzBackgroundOpacity", profile.opacity), 10, 100);
++    profile.glass = legacy.readEntry("MzGlassEnabled", profile.glass);
++    const QString family = legacy.readEntry("MzPathFontFamily", profile.family);
++    if (validFamily(family)) {
++        profile.family = family;
++    }
++    const int weight = legacy.readEntry("MzPathFontWeight", profile.weight);
++    if (validWeight(weight)) {
++        profile.weight = weight;
++    }
++    profile.size = std::clamp(legacy.readEntry("MzPathFontSize", profile.size), 8, 24);
++    return profile;
++}
++}
++
+ View::View(QWindow *)
+     : PlasmaQuick::PlasmaWindow()
+     , m_engine(PlasmaQuick::globalEngine())
+@@ -42,7 +137,22 @@
+     KCrash::initialize();
+ 
+     // used only by screen readers
+-    setTitle(i18n("KRunner"));
++    setTitle(u"KRunner-mz"_s);
++
++    // PlasmaWindow owns this frame. Dim it rather than the whole surface,
++    // so the current Plasma theme, compositor blur and text contrast stay intact.
++    const auto frameItems = contentItem()->childItems();
++    const auto frame = std::find_if(frameItems.cbegin(), frameItems.cend(), [](const QQuickItem *item) {
++        return item->inherits("PlasmaQuick::DialogBackground");
++    });
++    if (frame != frameItems.cend()) {
++        m_backgroundFrame = *frame;
++        // The native frame applies the theme's blur first. After a mask
++        // change, reapply our opt-in blur with the same rounded region.
++        connect(*frame, SIGNAL(maskChanged()), this, SLOT(refreshGlassBlur()), Qt::QueuedConnection);
++    } else {
++        qWarning("KRunner-mz: native Plasma background not found; leaving theme opacity unchanged");
++    }
+ 
+     m_config = KConfigGroup(KSharedConfig::openConfig(), u"General"_s);
+     m_stateData = KSharedConfig::openConfig(u"krunnerstaterc"_s, //
+@@ -71,12 +181,16 @@
+     auto obj = component.createWithInitialProperties(properties);
+ 
+     auto item = qobject_cast<QQuickItem *>(obj);
++    if (!item) {
++        qFatal() << "Cannot load KRunner UI:" << component.errors();
++    }
+     setMainItem(item);
+ 
+     auto updateSize = [this]() {
+         resize(QSize(mainItem()->implicitWidth(), mainItem()->implicitHeight()).grownBy(padding()).boundedTo(screen()->availableSize().shrunkBy(margins())));
+     };
+ 
++    connect(item, &QQuickItem::implicitWidthChanged, this, updateSize);
+     connect(item, &QQuickItem::implicitHeightChanged, this, updateSize);
+     connect(this, &View::paddingChanged, this, updateSize);
+     updateSize();
+@@ -92,6 +206,19 @@
+     connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, &View::slotFocusWindowChanged);
+ }
+ 
++QString View::localPath(const QUrl &url) const
++{
++    // Keep remote file://host/ URLs out of the local clipboard action.
++    return url.isLocalFile() && url.host().isEmpty() ? url.toLocalFile() : QString();
++}
++
++void View::copyPath(const QString &path) const
++{
++    if (!path.isEmpty()) {
++        QGuiApplication::clipboard()->setText(path);
++    }
++}
++
+ View::~View()
+ {
+     delete mainItem();
+@@ -141,8 +268,174 @@
+     positionOnScreen();
+ }
+ 
++int View::backgroundOpacity() const
++{
++    return m_backgroundOpacity;
++}
++
++void View::applyBackgroundOpacity(int opacity)
++{
++    opacity = std::clamp(opacity, 10, 100);
++    if (m_backgroundOpacity == opacity) {
++        return;
++    }
++    const bool crossedOpaque = (m_backgroundOpacity == 100) != (opacity == 100);
++    m_backgroundOpacity = opacity;
++    if (m_backgroundFrame) {
++        m_backgroundFrame->setOpacity(opacity / 100.0);
++    }
++    if (crossedOpaque) {
++        refreshGlassBlur();
++    }
++    Q_EMIT backgroundOpacityChanged();
++}
++
++void View::setBackgroundOpacity(int opacity)
++{
++    const int previousOpacity = m_backgroundOpacity;
++    applyBackgroundOpacity(opacity);
++    if (m_backgroundOpacity != previousOpacity) {
++        saveAppearance();
++    }
++}
++
++bool View::glassEnabled() const
++{
++    return m_glassEnabled;
++}
++
++void View::applyGlassEnabled(bool enabled)
++{
++    if (m_glassEnabled == enabled) {
++        return;
++    }
++    m_glassEnabled = enabled;
++    updateGlassBlur();
++    Q_EMIT glassEnabledChanged();
++}
++
++void View::setGlassEnabled(bool enabled)
++{
++    if (m_glassEnabled != enabled) {
++        applyGlassEnabled(enabled);
++        saveAppearance();
++    }
++}
++
++void View::updateGlassBlur()
++{
++    const auto frameMask = mask();
++    if (!isVisible() || !m_backgroundFrame || frameMask.isEmpty()) {
++        return;
++    }
++    const bool blur = m_glassEnabled ? m_backgroundOpacity < 100 : Plasma::Theme().blurBehindEnabled();
++    KWindowEffects::enableBlurBehind(this, blur, frameMask);
++}
++
++void View::refreshGlassBlur()
++{
++    if (m_glassEnabled) {
++        updateGlassBlur();
++    }
++}
++
++QFont View::pathFont() const
++{
++    return m_pathFont;
++}
++
++QStringList View::pathFontFamilies() const
++{
++    QStringList families = QFontDatabase::families();
++    families.removeIf([](const QString &family) { return !validFamily(family); });
++    return families;
++}
++
++bool View::applyPathFont(const QString &family, int weight, int pointSize)
++{
++    const QString available = QFontDatabase::hasFamily(family) ? family : QString::fromLatin1(fallbackPathFontFamily);
++    if (!validWeight(weight)) {
++        weight = defaultPathFontWeight;
++    }
++    QFont font(available, std::clamp(pointSize, 8, 24), weight);
++    font.setStyleHint(QFont::Monospace);
++    if (m_pathFont == font) {
++        return false;
++    }
++    m_pathFont = font;
++    Q_EMIT pathFontChanged();
++    return true;
++}
++
++void View::setPathFont(const QString &family, int weight, int pointSize)
++{
++    if (applyPathFont(family, weight, pointSize)) {
++        saveAppearance();
++    }
++}
++
++void View::resetPathFont()
++{
++    setPathFont(QString::fromLatin1(defaultPathFontFamily), defaultPathFontWeight, defaultPathFontSize);
++}
++
++void View::saveAppearance() const
++{
++    const QString name = appearanceFile();
++    const Appearance profile{m_backgroundOpacity, m_glassEnabled, m_pathFont.family(), int(m_pathFont.weight()), m_pathFont.pointSize()};
++    if ((QFileInfo::exists(name) && !readProfile(name)) || !QDir().mkpath(QFileInfo(name).absolutePath()) || !writeProfile(name, profile)) {
++        qWarning("KRunner-mz: could not save the appearance profile; validate or re-import settings.json.");
++    }
++}
++
++bool View::importAppearance(const QString &fileName)
++{
++    const auto profile = readProfile(fileName);
++    if (!profile) {
++        qCritical("KRunner-mz: invalid appearance JSON; existing settings were not changed.");
++        return false;
++    }
++    const QString name = appearanceFile();
++    if (!QDir().mkpath(QFileInfo(name).absolutePath()) || !writeProfile(name, *profile)) {
++        qCritical("KRunner-mz: could not save imported settings.");
++        return false;
++    }
++    return true;
++}
++
++bool View::exportAppearance(const QString &fileName)
++{
++    const QString name = appearanceFile();
++    const auto profile = QFileInfo::exists(name) ? readProfile(name) : std::optional(legacyAppearance());
++    if (!profile || !writeProfile(fileName, *profile)) {
++        qCritical("KRunner-mz: could not export settings; check the active profile and destination.");
++        return false;
++    }
++    return true;
++}
++
+ void View::loadConfig()
+ {
++    const QString name = appearanceFile();
++    const bool hasProfile = QFileInfo::exists(name);
++    const auto profile = hasProfile ? readProfile(name) : std::optional(legacyAppearance());
++    if (profile) {
++        applyBackgroundOpacity(profile->opacity);
++        applyGlassEnabled(profile->glass);
++        applyPathFont(profile->family, profile->weight, profile->size);
++        if (!hasProfile) {
++            saveAppearance();
++        }
++    } else {
++        qWarning("KRunner-mz: ignoring malformed appearance JSON without overwriting it.");
++        if (!m_appearanceLoaded) {
++            const Appearance defaults;
++            applyBackgroundOpacity(defaults.opacity);
++            applyGlassEnabled(defaults.glass);
++            applyPathFont(defaults.family, defaults.weight, defaults.size);
++        }
++    }
++    m_appearanceLoaded = true;
+     setFreeFloating(m_config.readEntry("FreeFloating", false));
+     setRetainPriorSearch(m_config.readEntry("RetainPriorSearch", true));
+     setPinned(m_stateData.readEntry("Pinned", false));
+@@ -152,6 +445,7 @@
+ void View::showEvent(QShowEvent *event)
+ {
+     QQuickWindow::showEvent(event);
++    refreshGlassBlur();
+     requestActivate();
+ }
+ 
+--- a/qml/RunCommand.qml
++++ b/qml/RunCommand.qml
+@@ -24,8 +24,58 @@
+     property string query
+     property string singleRunner
+     property bool showHistory: false
++    property bool settingsOpen: false
+     property string priorSearch: ""
+     property alias runnerManager: results.runnerManager
++    readonly property string fileRunner: "baloosearch"
++    readonly property bool fileSearchOnly: singleRunner === fileRunner
++    readonly property real searchWidth: Math.min(Kirigami.Units.gridUnit * 40,
++                                                 Math.max(0, Screen.desktopAvailableWidth - Kirigami.Units.gridUnit * 3))
++
++    function toggleSettings() {
++        root.settingsOpen = !root.settingsOpen
++        if (root.settingsOpen) {
++            opacityBox.forceActiveFocus(Qt.OtherFocusReason)
++        } else {
++            queryField.forceActiveFocus(Qt.OtherFocusReason)
++        }
++    }
++
++    function dismiss() {
++        if (root.settingsOpen) {
++            root.toggleSettings()
++        } else {
++            root.runnerWindow.visible = false
++        }
++    }
++
++    Keys.onEscapePressed: root.dismiss()
++
++    function toggleFileSearch() {
++        root.singleRunner = root.fileSearchOnly ? "" : root.fileRunner
++        fadedTextCompletion.text = ""
++        queryField.forceActiveFocus()
++    }
++
++    Shortcut {
++        sequence: "Ctrl+F"
++        enabled: !root.settingsOpen
++        onActivated: root.toggleFileSearch()
++    }
++
++    Shortcut {
++        sequence: "Ctrl+Shift+C"
++        enabled: results.visible && !!results.currentItem?.localPath
++        onActivated: {
++            root.runnerWindow.copyPath(results.currentItem.localPath)
++            copiedTimer.restart()
++        }
++    }
++
++    Timer {
++        id: copiedTimer
++        interval: 1600
++    }
+ 
+     LayoutMirroring.enabled: Application.layoutDirection === Qt.RightToLeft
+     LayoutMirroring.childrenInherit: true
+@@ -81,6 +131,8 @@
+                 root.query = ""
+                 fadedTextCompletion.text = "";
+                 root.showHistory = false
++                root.settingsOpen = false
++                copiedTimer.stop()
+             }
+         }
+     }
+@@ -97,10 +149,25 @@
+         }
+     }
+     
++    Rectangle {
++        visible: root.runnerWindow.glassEnabled
++        Layout.fillWidth: true
++        Layout.preferredHeight: 1
++        Layout.leftMargin: Kirigami.Units.smallSpacing * 2
++        Layout.rightMargin: Kirigami.Units.smallSpacing * 2
++        Layout.bottomMargin: Kirigami.Units.smallSpacing
++        gradient: Gradient {
++            orientation: Gradient.Horizontal
++            GradientStop { position: 0; color: "transparent" }
++            GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, 0.22) }
++            GradientStop { position: 1; color: "transparent" }
++        }
++    }
++
+     RowLayout {
+         Layout.alignment: Qt.AlignTop
+-
+-        Keys.onEscapePressed: root.runnerWindow.visible = false
++        Layout.preferredWidth: root.searchWidth
++        Layout.fillWidth: true
+ 
+         PlasmaComponents3.ToolButton {
+             id: usageHelpButton
+@@ -118,7 +185,7 @@
+             }
+         }
+         PlasmaComponents3.ToolButton {
+-            visible: !!root.singleRunner
++            visible: !!root.singleRunner && !root.fileSearchOnly
+             icon.name: results.singleRunnerMetaData.iconName
+             onClicked: () => {
+                 root.singleRunner = ""
+@@ -137,22 +204,32 @@
+             property bool allowCompletion: false
+             readonly property ListView activeListView: historyScrollView.visible ? listView : results
+ 
+-            Layout.minimumWidth: Kirigami.Units.gridUnit * 25
+-            Layout.maximumWidth: Kirigami.Units.gridUnit * 25
++            Layout.fillWidth: true
++            Layout.minimumWidth: 0
+ 
++            font.family: "Noto Sans"
++            font.styleName: ""
++            font.pointSize: Math.max(12, Kirigami.Theme.defaultFont.pointSize + 1)
++            font.weight: Font.Medium
+             activeFocusOnPress: true
++            enabled: !root.settingsOpen
+             placeholderText: results.singleRunner ? i18nc("Textfield placeholder text, query specific KRunner plugin",
+                                                     "Search '%1'…", results.singleRunnerMetaData.name)
+-                                                : i18nc("Textfield placeholder text", "Search…")
++                                                : i18n("KRunner-mz — Search apps and files…")
+             background.z: -2 // The fadedTextCompletion has -1, so it appears over the background
++            // Darkly paints an opaque line edit over the window's glass.
++            // Retain a little of its tint without covering the backdrop.
++            background.opacity: root.runnerWindow.glassEnabled
++                ? Math.min(0.16, root.runnerWindow.backgroundOpacity * 0.002) : 1.0
+ 
+             KeyNavigation.up: activeListView
+             KeyNavigation.down: activeListView
+             KeyNavigation.left: usageHelpButton
+-            KeyNavigation.right: configureButton
++            KeyNavigation.right: filesButton
+ 
+             QQC2.Label {
+                 id: fadedTextCompletion
++                font: queryField.font
+                 leftPadding: parent.leftPadding
+                 topPadding: parent.topPadding
+                 rightPadding: parent.rightPadding
+@@ -310,19 +387,29 @@
+             }
+         }
+         PlasmaComponents3.ToolButton {
++            id: filesButton
++            icon.name: "folder"
++            checkable: true
++            checked: root.fileSearchOnly
++            onClicked: root.toggleFileSearch()
++            Accessible.name: i18n("Search Files Only")
++            KeyNavigation.right: configureButton
++            KeyNavigation.down: queryField.activeListView
++            PlasmaComponents3.ToolTip {
++                text: i18n("Search files only (Ctrl+F)")
++            }
++        }
++        PlasmaComponents3.ToolButton {
+             id: configureButton
+             icon.name: "configure"
+-            onClicked: {
+-                root.runnerWindow.visible = false
+-                KCMLauncher.open("plasma/kcms/desktop/kcm_krunnersettings")
+-            }
+-            Accessible.name: i18n("Configure")
+-            Accessible.description: i18n("Configure KRunner Behavior")
+-            visible: KAuthorized.authorizeControlModule("kcm_krunnersettings")
++            checkable: true
++            checked: root.settingsOpen
++            onClicked: root.toggleSettings()
++            Accessible.name: i18n("KRunner-mz Settings")
+             KeyNavigation.right: pinButton
+-            KeyNavigation.down: queryField.activeListView
++            KeyNavigation.down: root.settingsOpen ? opacityBox : queryField.activeListView
+             PlasmaComponents3.ToolTip {
+-                text: i18n("Configure KRunner…")
++                text: i18n("KRunner-mz Settings")
+             }
+         }
+         PlasmaComponents3.ToolButton {
+@@ -340,12 +427,131 @@
+         }
+     }
+ 
++    ColumnLayout {
++        visible: root.settingsOpen
++        Layout.fillWidth: true
++        Layout.topMargin: Kirigami.Units.mediumSpacing
++        Layout.bottomMargin: Kirigami.Units.smallSpacing
++        Layout.leftMargin: Kirigami.Units.smallSpacing * 2
++        Layout.rightMargin: Kirigami.Units.smallSpacing * 2
++        spacing: Kirigami.Units.mediumSpacing
++
++        Kirigami.Heading {
++            level: 3
++            text: i18n("KRunner-mz Settings")
++        }
++        RowLayout {
++            Layout.fillWidth: true
++            PlasmaComponents3.Label {
++                Layout.fillWidth: true
++                text: i18n("Background opacity")
++                elide: Text.ElideRight
++            }
++            PlasmaComponents3.SpinBox {
++                id: opacityBox
++                from: 10
++                to: 100
++                value: root.runnerWindow.backgroundOpacity
++                editable: true
++                onValueModified: root.runnerWindow.backgroundOpacity = value
++                Accessible.name: i18n("Background opacity in percent")
++            }
++            PlasmaComponents3.Label { text: i18nc("Suffix for a percent value", "%") }
++            PlasmaComponents3.Button {
++                text: i18n("Reset")
++                enabled: root.runnerWindow.backgroundOpacity !== 95
++                onClicked: root.runnerWindow.backgroundOpacity = 95
++                Accessible.description: i18n("Restore 95% background opacity")
++            }
++        }
++        PlasmaComponents3.Switch {
++            text: i18n("Glass effect")
++            checked: root.runnerWindow.glassEnabled
++            onToggled: root.runnerWindow.glassEnabled = checked
++            Accessible.description: i18n("Blur behind the window and show a subtle highlight")
++        }
++        Kirigami.Separator { Layout.fillWidth: true }
++        RowLayout {
++            Layout.fillWidth: true
++            PlasmaComponents3.Label { text: i18n("Path font") }
++            PlasmaComponents3.ComboBox {
++                id: pathFontFamily
++                implicitWidth: Kirigami.Units.gridUnit * 12
++                implicitHeight: opacityBox.implicitHeight
++                Layout.fillWidth: true
++                Layout.minimumWidth: 0
++                textRole: "label"
++                model: root.settingsOpen ? root.runnerWindow.pathFontFamilies().map(family => ({label: family})) : []
++                currentIndex: model.findIndex(entry => entry.label === root.runnerWindow.pathFont.family)
++                Accessible.name: i18n("Path font family")
++                onActivated: root.runnerWindow.setPathFont(currentText, root.runnerWindow.pathFont.weight, root.runnerWindow.pathFont.pointSize)
++            }
++            PlasmaComponents3.ComboBox {
++                id: pathFontWeight
++                implicitWidth: Kirigami.Units.gridUnit * 6
++                implicitHeight: opacityBox.implicitHeight
++                textRole: "label"
++                model: [
++                    {label: i18n("Light"), weight: Font.Light},
++                    {label: i18n("Regular"), weight: Font.Normal},
++                    {label: i18n("Medium"), weight: Font.Medium},
++                    {label: i18n("Semibold"), weight: Font.DemiBold}
++                ]
++                currentIndex: model.findIndex(entry => entry.weight === root.runnerWindow.pathFont.weight)
++                Accessible.name: i18n("Path font weight")
++                onActivated: root.runnerWindow.setPathFont(root.runnerWindow.pathFont.family, model[currentIndex].weight, root.runnerWindow.pathFont.pointSize)
++            }
++            PlasmaComponents3.SpinBox {
++                from: 8
++                to: 24
++                value: root.runnerWindow.pathFont.pointSize
++                editable: true
++                Accessible.name: i18n("Path font size in points")
++                onValueModified: root.runnerWindow.setPathFont(root.runnerWindow.pathFont.family, root.runnerWindow.pathFont.weight, value)
++            }
++            PlasmaComponents3.ToolButton {
++                icon.name: "edit-undo"
++                Accessible.name: i18n("Reset path font")
++                onClicked: root.runnerWindow.resetPathFont()
++                PlasmaComponents3.ToolTip { text: i18n("Reset path font") }
++            }
++        }
++        PlasmaComponents3.Label {
++            Layout.fillWidth: true
++            text: '~/Projects/Notes'
++            textFormat: Text.PlainText
++            elide: Text.ElideMiddle
++            font: root.runnerWindow.pathFont
++            opacity: 0.95
++            Accessible.name: i18n("Path font preview")
++        }
++        Kirigami.Separator { Layout.fillWidth: true }
++        PlasmaComponents3.Button {
++            text: i18n("Search Sources…")
++            icon.name: "system-search"
++            visible: KAuthorized.authorizeControlModule("kcm_plasmasearch")
++            onClicked: {
++                root.runnerWindow.visible = false
++                KCMLauncher.open("plasma/kcms/systemsettings/kcm_plasmasearch")
++            }
++        }
++        PlasmaComponents3.Button {
++            text: i18n("KDE KRunner Behavior…")
++            icon.name: "preferences-system"
++            visible: KAuthorized.authorizeControlModule("kcm_krunnersettings")
++            onClicked: {
++                root.runnerWindow.visible = false
++                KCMLauncher.open("plasma/kcms/desktop/kcm_krunnersettings")
++            }
++        }
++    }
++
+     PlasmaComponents3.ScrollView {
+-        visible: results.count > 0
++        visible: !root.settingsOpen && results.count > 0
+         enabled: visible
+         Layout.fillWidth: true
+         Layout.fillHeight: true
+-        Layout.maximumHeight: Math.max(listView.contentHeight, results.contentHeight)
++        Layout.maximumHeight: Math.min(results.contentHeight, Screen.desktopAvailableHeight * 0.48)
+         // This replaces the ColumnLayout spacing
+         Layout.topMargin: Kirigami.Units.smallSpacing
+ 
+@@ -358,8 +564,9 @@
+             }
+         }
+ 
+-        Milou.ResultsView {
++        ResultsView {
+             id: results
++            pathProvider: root.runnerWindow
+             queryString: root.query
+             queryField: queryField
+             singleRunner: root.singleRunner
+@@ -385,6 +592,20 @@
+         }
+     }
+ 
++    PlasmaComponents3.Label {
++        Layout.fillWidth: true
++        Layout.topMargin: Kirigami.Units.smallSpacing
++        Layout.leftMargin: Kirigami.Units.smallSpacing * 2
++        visible: results.visible && !!results.currentItem?.localPath
++        font: Kirigami.Theme.smallFont
++        opacity: 0.8
++        elide: Text.ElideRight
++        text: copiedTimer.running ? i18n("Path copied")
++            : root.fileSearchOnly && results.currentItem?.actions?.length > 0
++              ? i18n("Enter  Open    ·    Shift+Enter  Show in Dolphin    ·    Ctrl+Shift+C  Copy path")
++              : i18n("Enter  Open    ·    Ctrl+Shift+C  Copy path")
++    }
++
+     PlasmaComponents3.ScrollView {
+         id: historyScrollView
+         Layout.fillWidth: true
+@@ -392,7 +613,7 @@
+         Layout.maximumHeight: listView.contentHeight
+         // This replaces the ColumnLayout spacing
+         Layout.topMargin: Kirigami.Units.smallSpacing
+-        visible: root.query.length === 0 && listView.count > 0
++        visible: !root.settingsOpen && root.query.length === 0 && listView.count > 0
+         // don't accept keyboard input when not visible so the keys propagate to the other list
+         enabled: visible
+ 
+--- a/qml/ResultsView.qml
++++ b/qml/ResultsView.qml
+@@ -9,15 +9,37 @@
+ import QtQuick
+ import QtQuick.Templates as T
+ 
++import org.kde.kirigami as Kirigami
+ import org.kde.plasma.extras 2.0 as PlasmaExtras
+ import org.kde.milou as Milou
+ 
+ ListView {
+     id: listView
+-    property alias queryString: resultModel.queryString
++    property string queryString
++    readonly property var highlightPattern: {
++        const query = queryString.trim()
++        if (!query || query.length > 120) {
++            return null
++        }
++        const words = [...new Set(query.split(/\s+/).filter(word => word.length > 1))]
++        const terms = [query, ...words.filter(word => word !== query)]
++        const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
++        return new RegExp(escaped.join("|"), "gi")
++    }
++    onQueryStringChanged: resultModel.queryString = queryString
+     property alias singleRunner: resultModel.singleRunner
++    onSingleRunnerChanged: Qt.callLater(listView.refreshScope)
++
++    function refreshScope() {
++        // ResultsModel sets the runner but doesn't rerun an unchanged query on its own.
++        // Deferring coalesces scope + text updates from the same D-Bus call.
++        if (queryString.trim().length > 0) {
++            resultModel.queryString = queryString
++        }
++    }
+     property alias runnerManager: resultModel.runnerManager
+     property var queryField
++    required property var pathProvider
+ 
+     property alias singleRunnerMetaData: resultModel.singleRunnerMetaData
+     property alias querying: resultModel.querying
+@@ -106,9 +128,15 @@
+     }
+ 
+     delegate: ResultDelegate {
+-        id: resultDelegate
+         width: listView.width
+         reversed: listView.reversed
++        categoryWidth: Kirigami.Units.gridUnit * (width < 520 ? 4 : 6)
++        pathFont: listView.pathProvider.pathFont
++        highlightPattern: listView.highlightPattern
++        // Baloo results identify themselves by file URL. App results may also
++        // have local URLs (their .desktop files), but those aren't file hits.
++        localPath: (model.matchId?.startsWith("file://") || model.matchId?.startsWith("baloosearch_"))
++                   && model.urls?.length === 1 ? listView.pathProvider.localPath(model.urls[0]) : ""
+     }
+ 
+     onCountChanged: {
+@@ -297,7 +325,7 @@
+     }
+ 
+     function setQueryString(queryString) {
+-        resultModel.queryString = queryString
++        listView.queryString = queryString
+         runAutomatically = false
+     }
+ 
+--- a/qml/ResultDelegate.qml
++++ b/qml/ResultDelegate.qml
+@@ -38,18 +38,57 @@
+     required property var model
+     required property var actions
+ 
+-    property alias displayText: displayLabel.text
+-
+-    displayText: model.display
++    property string displayText: String(model.display ?? "")
++    property string localPath: ""
++    property font pathFont
++    property var highlightPattern: null
++    readonly property bool localFile: localPath.length > 0
++    readonly property string parentPath: localFile ? localPath.slice(0, localPath.lastIndexOf("/")) || "/" : ""
++    readonly property bool useNativeMarkup: !localFile && !!model.multiLine
++    readonly property bool darkPalette: {
++        const c = Kirigami.Theme.backgroundColor
++        return c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 < 0.5
++    }
++    readonly property string matchColor: darkPalette ? "#ffd28a" : "#85470c"
++    readonly property string pathColor: darkPalette ? "#aaaaaa" : "#686868"
++    readonly property string folderColor: darkPalette ? "#bebebe" : "#525252"
++
++    function escapeMarkup(value) {
++        return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
++    }
++
++    function matchText(value, pattern) {
++        if (!pattern || down) {
++            return escapeMarkup(value)
++        }
++        let result = ""
++        let end = 0
++        value.replace(pattern, (fragment, position) => {
++            result += escapeMarkup(value.slice(end, position))
++                      + '<font color="' + matchColor + '">' + escapeMarkup(fragment) + '</font>'
++            end = position + fragment.length
++            return fragment
++        })
++        return result + escapeMarkup(value.slice(end))
++    }
++
++    function directoryText(value) {
++        const start = value.lastIndexOf("/") + 1
++        if (down || start >= value.length) {
++            return escapeMarkup(value)
++        }
++        return escapeMarkup(value.slice(0, start)) + '<font color="' + folderColor + '">'
++               + escapeMarkup(value.slice(start)) + '</font>'
++    }
+ 
+     Accessible.role: Accessible.ListItem
+-    Accessible.name: displayLabel.text
++    Accessible.name: displayText
+     Accessible.description: {
+         var section = ListView.section;
+         if (!section) {
+             return "";
+         }
+-        var subtext = subtextLabel.text;
++        var subtext = resultDelegate.localFile ? resultDelegate.parentPath : subtextLabel.text;
+         if (subtext.length > 0) {
+             return i18nd("milou", "%1, in category %2", subtext, section);
+         } else {
+@@ -175,33 +214,59 @@
+                 selected: resultDelegate.down
+             }
+ 
+-            PlasmaComponents3.Label {
+-                id: displayLabel
+-
+-                elide: Text.ElideMiddle
+-                wrapMode: model.multiLine ? Text.WordWrap : Text.NoWrap
+-                maximumLineCount: model.multiLine ? Infinity : 1
+-                verticalAlignment: Text.AlignVCenter
+-                // For multiLine we offer styled text, otherwise we default to plain text
+-                textFormat: model.multiLine ? Text.StyledText : Text.PlainText
+-                color: resultDelegate.down ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+-                // The extra spacing accounts for the right margin so the text doesn't overlap the actions
+-                Layout.rightMargin: Kirigami.Units.smallSpacing
+-                Layout.maximumWidth: labelLayout.width - typePixmap.implicitWidth
+-
+-                PlasmaComponents3.ToolTip {
+-                    text: displayLabel.text
+-                    visible: displayLabelHoverHandler.hovered && displayLabel.truncated
+-                    timeout: -1
++            ColumnLayout {
++                Layout.fillWidth: resultDelegate.localFile
++                Layout.minimumWidth: 0
++                Layout.maximumWidth: Math.max(0, labelLayout.width - typePixmap.width - Kirigami.Units.smallSpacing * 3)
++                spacing: 1
++
++                PlasmaComponents3.Label {
++                    id: displayLabel
++                    font.family: "Noto Sans"
++                    font.styleName: ""
++                    font.pointSize: Math.max(11, Kirigami.Theme.defaultFont.pointSize)
++                    font.weight: Font.Medium
++                    Layout.fillWidth: true
++                    Layout.minimumWidth: 0
++                    elide: resultDelegate.localFile ? Text.ElideNone : Text.ElideMiddle
++                    wrapMode: resultDelegate.localFile ? Text.Wrap : model.multiLine ? Text.WordWrap : Text.NoWrap
++                    maximumLineCount: resultDelegate.localFile || model.multiLine ? Infinity : 1
++                    textFormat: Text.StyledText
++                    text: resultDelegate.useNativeMarkup ? resultDelegate.displayText
++                                                         : resultDelegate.matchText(resultDelegate.displayText, resultDelegate.highlightPattern)
++                    color: resultDelegate.down ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++
++                    PlasmaComponents3.ToolTip {
++                        text: resultDelegate.displayText
++                        visible: displayLabelHoverHandler.hovered && displayLabel.truncated
++                        timeout: -1
++                    }
++                    HoverHandler { id: displayLabelHoverHandler }
+                 }
+ 
+-                HoverHandler {
+-                    id: displayLabelHoverHandler
++                PlasmaComponents3.Label {
++                    id: filePathLabel
++                    Layout.fillWidth: true
++                    Layout.minimumWidth: 0
++                    visible: resultDelegate.localFile
++                    text: resultDelegate.directoryText(resultDelegate.parentPath)
++                    textFormat: Text.StyledText
++                    elide: Text.ElideMiddle
++                    font: resultDelegate.pathFont
++                    color: resultDelegate.down ? displayLabel.color : resultDelegate.pathColor
++                    opacity: 0.95
++
++                    PlasmaComponents3.ToolTip {
++                        text: resultDelegate.localPath
++                        visible: pathHover.hovered
++                    }
++                    HoverHandler { id: pathHover }
+                 }
+             }
+ 
+             PlasmaComponents3.Label {
+                 id: subtextLabel
++                visible: !resultDelegate.localFile
+                 Layout.fillWidth: true
+                 // HACK If displayLabel is too long it will shift this label outside boundaries
+                 // but still render the text leading to it overlapping the action buttons looking horrible

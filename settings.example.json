@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "backgroundOpacity": 95,
+  "glassEffect": true,
+  "pathFont": {
+    "family": "JetBrains Mono",
+    "weight": 300,
+    "sizePt": 10
+  }
+}
